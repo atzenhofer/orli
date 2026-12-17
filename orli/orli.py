@@ -36,6 +36,29 @@ from kraken.containers import Segmentation, BaselineLine
 
 import uuid
 
+
+def is_repeat(points: torch.Tensor,
+              kept: list[tuple[float, float, float]],
+              tolerance: float,
+              min_overlap: float = 0.5) -> bool:
+    """
+    Whether a baseline lies on a line already kept.
+
+    Args:
+        points: baseline points with shape ``n x 2`` in normalised page coordinates.
+        kept: ``(x0, x1, mean y)`` of every baseline kept so far.
+        tolerance: largest difference of mean heights for the same line.
+        min_overlap: smallest overlap in x, as a share of the shorter baseline.
+    """
+    x0, x1 = points[:, 0].min().item(), points[:, 0].max().item()
+    y = points[:, 1].mean().item()
+    for kept_x0, kept_x1, kept_y in kept:
+        overlap = min(x1, kept_x1) - max(x0, kept_x0)
+        shorter = max(min(x1 - x0, kept_x1 - kept_x0), 1e-6)
+        if overlap / shorter >= min_overlap and abs(y - kept_y) < tolerance:
+            return True
+    return False
+
 logger = logging.getLogger(__name__)
 
 
@@ -356,6 +379,36 @@ class OrliModel(nn.Module, SegmentationBaseModel):
                             text_direction=self._inf_config.text_direction,
                             lines=lines)
 
+    def _keep(self,
+              curves: torch.Tensor,
+              eos_token_reached: torch.Tensor,
+              kept: list[list[tuple[float, float, float]]],
+              repeats: list[int]) -> torch.Tensor:
+        """
+        Which of this step's baselines are kept: a baseline on a line already kept is dropped, and an item ends
+        (``eos_token_reached`` set) after ``max_repeats`` dropped baselines in a row.
+        """
+        keep = torch.ones(curves.shape[0], dtype=torch.bool, device=curves.device)
+        max_repeats = getattr(self._inf_config, 'max_repeats', 0)
+        if not max_repeats:
+            return keep
+        tolerance = getattr(self._inf_config, 'repeat_tolerance', 0.01)
+        points = curve_vector_to_polyline(curves.float(), num_points=self.baseline_num_points).cpu()
+        for idx in range(curves.shape[0]):
+            if eos_token_reached[idx]:
+                continue
+            if is_repeat(points[idx], kept[idx], tolerance):
+                keep[idx] = False
+                repeats[idx] += 1
+                if repeats[idx] >= max_repeats:
+                    eos_token_reached[idx] = True
+            else:
+                kept[idx].append((points[idx, :, 0].min().item(),
+                                  points[idx, :, 0].max().item(),
+                                  points[idx, :, 1].mean().item()))
+                repeats[idx] = 0
+        return keep
+
     @torch.inference_mode()
     def predict_curves(self, encoder_input: torch.FloatTensor) -> torch.Tensor:
         """
@@ -404,6 +457,9 @@ class OrliModel(nn.Module, SegmentationBaseModel):
 
         eos_token_reached = torch.zeros(self._batch_size, dtype=torch.bool, device=encoder_input.device)
         eos_token_reached |= tokens[:, -1] == eos_token
+        kept = [[] for _ in range(self._batch_size)]
+        repeats = [0] * self._batch_size
+        keep_masks = [self._keep(curves, eos_token_reached, kept, repeats)]
 
         eos_token_mask = torch.ones(self._batch_size, 0, dtype=torch.int32, device=curves.device)
 
@@ -430,6 +486,7 @@ class OrliModel(nn.Module, SegmentationBaseModel):
             curr_pos += 1
 
             eos_token_reached |= tokens[:, -1] == eos_token
+            keep_masks.append(self._keep(curves, eos_token_reached, kept, repeats))
 
             logger.info(f'Generated tokens: {tokens} Generated curves: {curves}')
 
@@ -437,6 +494,7 @@ class OrliModel(nn.Module, SegmentationBaseModel):
                 break
 
         eos_token_mask = torch.cat([eos_token_mask, ~eos_token_reached.reshape(self._batch_size, 1)], dim=-1)
+        eos_token_mask = eos_token_mask * torch.stack(keep_masks, dim=1).to(eos_token_mask.dtype)
         eos_curve_mask = eos_token_mask.expand(self.baseline_dim, -1, -1).permute(1, 2, 0)
         self._last_eos_reached = eos_token_reached.detach().clone()
         return torch.stack(generated_curves, dim=1) * eos_curve_mask

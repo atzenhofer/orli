@@ -116,6 +116,11 @@ class OrliSegmentationInferenceConfig(SegmentationInferenceConfig):
     def __init__(self, **kwargs):
         self.max_predicted_lines = kwargs.pop('max_predicted_lines', 768)
         self.polygonize = kwargs.pop('polygonize', False)
+        # A predicted baseline on a line already kept (overlapping it in x by at least half the shorter of the two
+        # and within repeat_tolerance of its mean height, in coordinates normalised to the page) is dropped, and a
+        # page ends after max_repeats such baselines in a row; max_repeats 0 turns the guard off.
+        self.max_repeats = kwargs.pop('max_repeats', 3)
+        self.repeat_tolerance = kwargs.pop('repeat_tolerance', 0.01)
         self.baseline_num_points = kwargs.pop('baseline_num_points', None) or DEFAULT_NUM_BASELINE_POINTS
         super().__init__(**kwargs)
 
