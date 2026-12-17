@@ -59,7 +59,7 @@ def segment(im: 'Image.Image',
         A :class:`Segmentation` container with detected baselines.
     """
     if config is None:
-        config = OrliSegmentationInferenceConfig()
+        config = OrliSegmentationInferenceConfig(precision='bf16-true')
     models = load_models(model_path, tasks=['segmentation'])
     task = SegmentationTaskModel(models)
     return task.predict(im, config)

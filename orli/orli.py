@@ -40,6 +40,14 @@ import uuid
 logger = logging.getLogger(__name__)
 
 
+def decodes_in_fp32(parameter_dtype: torch.dtype, autocast_enabled: bool) -> bool:
+    """
+    Whether decoding runs in fp32: parameters not in bfloat16 and no autocast active. The base
+    weights were trained in bfloat16 and repeat their last baseline without end in fp32.
+    """
+    return parameter_dtype != torch.bfloat16 and not autocast_enabled
+
+
 __all__ = ['OrliModel']
 
 
@@ -317,7 +325,14 @@ class OrliModel(nn.Module, SegmentationBaseModel):
             image_input = self.im_transforms(im).unsqueeze(0)
         image_input = self._fabric.to_device(image_input)
 
-        curves = self.predict_curves(image_input)
+        # Mixed precision only takes effect inside the precision plugin's autocast, which
+        # Lightning enters for training and testing but kraken does not for inference.
+        with self._fabric.autocast():
+            if decodes_in_fp32(self.m_dtype, torch.is_autocast_enabled(image_input.device.type)):
+                logger.warning('Decoding in fp32: the base model was trained in bfloat16 and may repeat '
+                               'its last baseline until max_predicted_lines; use precision bf16-true '
+                               'or bf16-mixed.')
+            curves = self.predict_curves(image_input)
         if curves.dim() == 3:
             curves = curves[0]
         non_empty = curves.abs().sum(dim=-1) > 0
